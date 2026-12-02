@@ -1,5 +1,5 @@
 -- @description Script Regions: a region for every screenplay line spoken in the project's recordings
--- @version 0.1.2
+-- @version 0.1.3
 -- @about
 --   Choose a screenplay (PDF, Final Draft, Fountain or text). Every recording
 --   used by the project's items is transcribed with local Whisper (through the
@@ -96,8 +96,8 @@ function ui.ask_script()
   return path
 end
 
-local DEFAULTS = { timing = "seconds", snap = "beat", pad_before = "0", pad_after = "0", model = "accurate", items = "all", replace = "yes", numbers = "no", shorten = "no", spliced = "join" }
-local FIELDS = { "timing", "snap", "pad_before", "pad_after", "model", "items", "replace", "numbers", "shorten", "spliced" }
+local DEFAULTS = { timing = "seconds", snap = "beat", pad_before = "0", pad_after = "0", model = "accurate", items = "all", replace = "yes", numbers = "no", shorten = "no", spliced = "join", gate = "off" }
+local FIELDS = { "timing", "snap", "pad_before", "pad_after", "model", "items", "replace", "numbers", "shorten", "spliced", "gate" }
 
 -- What each field accepts, to throw out saved values that no longer fit.
 local VALID = {
@@ -120,7 +120,9 @@ local function load_options()
     local vals = split(saved, "|")
     for i, k in ipairs(FIELDS) do
       local v = trim((vals[i] or ""):lower())
-      if VALID[k] then
+      if k == "gate" then
+        if tonumber(v) then cur.gate = string.format("%g", -math.abs(tonumber(v))) end
+      elseif VALID[k] then
         if VALID[k][v] then cur[k] = v end
       elseif tonumber(v) and tonumber(v) >= 0 then
         cur[k] = string.format("%g", tonumber(v))
@@ -207,6 +209,7 @@ local ROWS = {
   { key = "numbers", label = "Line numbers", choices = { { "no", "Off" }, { "yes", "On  (12 Bartender: ...)" } } },
   { key = "shorten", label = "Long lines", choices = { { "no", "Full text" }, { "yes", "First 8 words..." } } },
   { key = "spliced", label = "Spliced lines", choices = { { "join", "Join the pieces into one region" }, { "split", "A region per piece, with its words" } } },
+  { key = "gate", label = "Gate", text = true, placeholder = "Off  (type a level, like -45)", hint = "quieter peaks are ignored" },
 }
 
 local function row_choices(row, v)
@@ -242,7 +245,7 @@ local function audio_tracks()
       local _, name = reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", "", false)
       if name == "" then name = "Track " .. (i + 1) end
       local c = reaper.GetTrackColor(tr)
-      out[#out + 1] = { guid = reaper.GetTrackGUID(tr), name = name, items = n, color = c ~= 0 and { reaper.ColorFromNative(c) } or nil }
+      out[#out + 1] = { track = tr, guid = reaper.GetTrackGUID(tr), name = name, items = n, color = c ~= 0 and { reaper.ColorFromNative(c) } or nil }
     end
   end
   return out
@@ -272,6 +275,38 @@ function ui.ask_options(done)
   local list_y = head_y + 26
   open_window(470, list_y + shown * TRACK_H + 18 + BTN_H + PAD)
   local was_down, scroll = false, 0
+
+  -- Selecting tracks in REAPER ticks just those (a selected folder counts for
+  -- the tracks in it), now and whenever the selection changes while the
+  -- window is open. Ticking by hand still works in between.
+  local last_selection, from_selection
+  local function follow_selection()
+    local picked, key = {}, {}
+    for _, t in ipairs(tracks) do
+      local tr = t.track
+      while tr and reaper.ValidatePtr2(0, tr, "MediaTrack*") do
+        if reaper.IsTrackSelected(tr) then
+          picked[t.guid] = true
+          key[#key + 1] = t.guid
+          break
+        end
+        tr = reaper.GetParentTrack(tr)
+      end
+    end
+    key = table.concat(key, " ")
+    if key == last_selection then return end
+    last_selection = key
+    if key == "" then
+      from_selection = false
+      return
+    end
+    off = {}
+    for _, t in ipairs(tracks) do
+      if not picked[t.guid] then off[t.guid] = true end
+    end
+    from_selection = true
+  end
+  follow_selection()
 
   local function chosen()
     local n = 0
@@ -320,10 +355,29 @@ function ui.ask_options(done)
     return over and released
   end
 
+  -- The text box being typed in, and what's typed so far.
+  local editing, typed = nil, ""
+  local function commit()
+    local n = tonumber(typed)
+    -- dBFS never goes above 0, so "45" means -45. Empty or not a number: off.
+    cur[editing.key] = n and string.format("%g", math.max(-120, -math.abs(n))) or "off"
+    editing = nil
+  end
+
   local function frame()
+    follow_selection()
     local can_go = #tracks == 0 or chosen() > 0
     local ch = gfx.getchar()
     if ch < 0 then return done(nil) end
+    if editing then
+      if ch == 13 or ch == 9 then commit()
+      elseif ch == 27 then editing = nil
+      elseif ch == 8 then typed = typed:sub(1, -2)
+      elseif (ch >= 48 and ch <= 57) or ch == 45 or ch == 46 then
+        if #typed < 7 then typed = typed .. string.char(ch) end
+      end
+      ch = 0
+    end
     if ch == 27 then return finish(false) end
     if ch == 13 and can_go then return finish(true) end
     local down = gfx.mouse_cap & 1 == 1
@@ -333,6 +387,12 @@ function ui.ask_options(done)
     gfx.set(0.13, 0.13, 0.14) gfx.rect(0, 0, gfx.w, gfx.h, 1)
     local fx = PAD + LABEL_W
     local fw = gfx.w - PAD - fx
+    -- A click anywhere else finishes typing.
+    if editing and released then
+      local i = 0
+      for n, row in ipairs(ROWS) do if row == editing then i = n end end
+      if not inside(fx, PAD + (i - 1) * ROW_H, fw, FIELD_H) then commit() end
+    end
     local open
     for i, row in ipairs(ROWS) do
       local y = PAD + (i - 1) * ROW_H
@@ -340,28 +400,47 @@ function ui.ask_options(done)
       local over = on and inside(fx, y, fw, FIELD_H)
       local k = on and 0.75 or 0.42
       gfx.set(k, k, k) text_at(row.label, PAD, y, FIELD_H)
-      k = not on and 0.16 or over and 0.27 or 0.2
+      k = not on and 0.16 or (over or editing == row) and 0.27 or 0.2
       gfx.set(k, k, k + 0.02) gfx.rect(fx, y, fw, FIELD_H, 1)
-      if on then
+      if row.text then
+        local v = cur[row.key]
+        if editing == row then
+          gfx.set(0.9, 0.62, 0) gfx.rect(fx, y, fw, FIELD_H, 0)
+          gfx.set(0.95, 0.95, 0.95) text_at(typed, fx + 10, y, FIELD_H)
+          local tw = gfx.measurestr(typed)
+          if reaper.time_precise() % 1 < 0.55 then gfx.line(fx + 11 + tw, y + 6, fx + 11 + tw, y + FIELD_H - 7) end
+          gfx.set(0.5, 0.5, 0.5) text_at("dB", fx + 16 + tw, y, FIELD_H)
+        elseif v == "off" then
+          gfx.set(0.5, 0.5, 0.5) text_at(row.placeholder, fx + 10, y, FIELD_H)
+        else
+          gfx.set(0.92, 0.92, 0.92) text_at(v .. " dB", fx + 10, y, FIELD_H)
+          local hw = gfx.measurestr(row.hint)
+          gfx.set(0.5, 0.5, 0.5) text_at(row.hint, fx + fw - 10 - hw, y, FIELD_H)
+        end
+        if over and released and editing ~= row then
+          editing, typed = row, v ~= "off" and v or ""
+        end
+      elseif on then
         gfx.set(0.92, 0.92, 0.92) text_at(value_text(row, cur[row.key]), fx + 10, y, FIELD_H)
         local ax, ay = fx + fw - 20, y + math.floor(FIELD_H / 2) - 2
         gfx.set(0.7, 0.7, 0.7) gfx.triangle(ax, ay, ax + 8, ay, ax + 4, ay + 4)
       else
         gfx.set(0.42, 0.42, 0.42) text_at("only with " .. row.when .. " timing", fx + 10, y, FIELD_H)
       end
-      if over and released then open = { row, fx, y + FIELD_H } end
+      if over and released and not row.text then open = { row, fx, y + FIELD_H } end
     end
 
     -- Which tracks to read.
     local lw = gfx.w - PAD * 2
     gfx.set(0.75, 0.75, 0.75) text_at("Tracks", PAD, head_y, 20)
     if #tracks > 0 then
-      gfx.set(0.5, 0.5, 0.5) text_at(string.format("%d of %d", chosen(), #tracks), PAD + 62, head_y, 20)
+      gfx.set(0.5, 0.5, 0.5) text_at(string.format("%d of %d%s", chosen(), #tracks, from_selection and ", as selected in REAPER" or ""), PAD + 62, head_y, 20)
       local none_x = gfx.w - PAD - gfx.measurestr("None")
       local all_x = none_x - 18 - gfx.measurestr("All")
-      if link("All", all_x, head_y, released) then off = {} end
+      if link("All", all_x, head_y, released) then off, from_selection = {}, false end
       if link("None", none_x, head_y, released) then
         for _, t in ipairs(tracks) do off[t.guid] = true end
+        from_selection = false
       end
     end
     local list_h = shown * TRACK_H
@@ -404,7 +483,7 @@ function ui.ask_options(done)
       local k = on and 0.92 or 0.5
       gfx.set(k, k, k) text_at(fit(t.name, rw - 36 - 34 - cw - 20), bx + 36, y, TRACK_H)
       gfx.set(0.5, 0.5, 0.5) text_at(count, PAD + rw - 10 - cw, y, TRACK_H)
-      if over and released then off[t.guid] = not off[t.guid] or nil end
+      if over and released then off[t.guid], from_selection = not off[t.guid] or nil, false end
     end
     if max_scroll > 0 then
       local th = math.max(16, math.floor(list_h * shown / #tracks))
@@ -445,6 +524,7 @@ local function parse_options(o)
     numbers = pick(o.numbers, { "yes", "no" }, "no") == "yes",
     shorten = pick(o.shorten, { "yes", "no" }, "no") == "yes",
     join = pick(o.spliced, { "join", "split" }, "join") == "join",
+    gate = tonumber(o.gate) and -math.abs(tonumber(o.gate)) or nil, -- dBFS; nil is off
     tracks = o.tracks, -- GUID set; nil means every track
   }
 end
@@ -523,7 +603,7 @@ local function parse_result(text)
     elseif kind == "L" then
       r.lines[tonumber(f[2])] = { number = tonumber(f[3]), speaker = tonumber(f[4]), text = f[5] or "" }
     elseif kind == "F" then
-      r.files[tonumber(f[2])] = { voice = f[3], speaker = tonumber(f[4]), found = tonumber(f[5]), error = f[6] or "", shift = tonumber(f[7]) or 0 }
+      r.files[tonumber(f[2])] = { voice = f[3], speaker = tonumber(f[4]), found = tonumber(f[5]), error = f[6] or "", shift = tonumber(f[7]) or 0, gated = tonumber(f[8]) or 0 }
     elseif kind == "T" then
       local words = {}
       for w in (f[8] or ""):gmatch("[^,]+") do
@@ -810,7 +890,8 @@ local function summary(files, r, plan, removed)
     else
       local shift = (fr.shift and math.abs(fr.shift) >= 0.0005) and string.format(" (REAPER plays it %d ms later than it decodes, allowed for)", math.floor(fr.shift * 1000 + 0.5)) or ""
       local n = fr.found or 0
-      out[#out + 1] = string.format("%s: %s, %d line%s%s", name, who or "?", n, n == 1 and "" or "s", shift)
+      local gated = (fr.gated or 0) > 0 and string.format(" (%d more under the gate)", fr.gated) or ""
+      out[#out + 1] = string.format("%s: %s, %d line%s%s%s", name, who or "?", n, n == 1 and "" or "s", gated, shift)
     end
   end
   return table.concat(out, "\n")
@@ -928,7 +1009,12 @@ local function run_helper(script_path, files, opt, done)
     cleanup(base, probe_files)
     return done({ error = "couldn't write to " .. job })
   end
-  local cmd = table.concat({ quote(HELPER), "--script", quote(script_path), "--job", quote(job), "--out", quote(out), "--progress", quote(prog), "--cancel", quote(cancel), "--model", opt.model }, " ")
+  local args = { quote(HELPER), "--script", quote(script_path), "--job", quote(job), "--out", quote(out), "--progress", quote(prog), "--cancel", quote(cancel), "--model", opt.model }
+  if opt.gate then
+    args[#args + 1] = "--gate"
+    args[#args + 1] = string.format("%g", opt.gate)
+  end
+  local cmd = table.concat(args, " ")
   reaper.ExecProcess(cmd, -2)
 
   local win = ui.progress_window and ui.progress_window() or Progress.open()

@@ -43,11 +43,13 @@ struct Args {
     progress: Option<PathBuf>,
     cancel: Option<PathBuf>,
     model: ModelKind,
+    /// Peak level in dBFS below which sound is ignored, if set.
+    gate: Option<f32>,
 }
 
 fn args() -> Result<Args> {
     let mut a = std::env::args().skip(1);
-    let (mut script, mut job, mut out, mut progress, mut cancel, mut model) = (None, None, None, None, None, ModelKind::Accurate);
+    let (mut script, mut job, mut out, mut progress, mut cancel, mut model, mut gate) = (None, None, None, None, None, ModelKind::Accurate, None);
     while let Some(k) = a.next() {
         let mut v = || a.next().ok_or_else(|| anyhow!("{k} needs a value"));
         match k.as_str() {
@@ -56,6 +58,12 @@ fn args() -> Result<Args> {
             "--out" => out = Some(PathBuf::from(v()?)),
             "--progress" => progress = Some(PathBuf::from(v()?)),
             "--cancel" => cancel = Some(PathBuf::from(v()?)),
+            "--gate" => {
+                let v = v()?;
+                let db: f32 = v.parse().map_err(|_| anyhow!("--gate needs a level in dB, not {v}"))?;
+                // dBFS never goes above 0, so "45" means -45.
+                gate = Some(-db.abs());
+            }
             "--model" => {
                 model = match v()?.as_str() {
                     "fast" => ModelKind::Fast,
@@ -73,6 +81,7 @@ fn args() -> Result<Args> {
         progress,
         cancel,
         model,
+        gate,
     })
 }
 
@@ -251,6 +260,8 @@ struct FileResult {
     found: Vec<Found>,
     /// Seconds REAPER plays this file later than we decode it (already applied).
     shift: f64,
+    /// Lines left out because they stayed under the gate.
+    gated: usize,
     error: Option<String>,
 }
 
@@ -356,9 +367,49 @@ fn percentile(mut v: Vec<f32>, p: f32) -> Option<f32> {
     Some(v[((v.len() - 1) as f32 * p) as usize])
 }
 
-/// Returns who was speaking, the lines found (in REAPER's time for the file),
-/// and how far REAPER's decode is shifted from ours.
-fn look_through(script: &Script, job: &Job, engine: &transcribe::Engine, model: ModelKind, cancel: &AtomicBool, progress: &mut dyn FnMut(f32, &str)) -> Result<(Voice, Vec<Found>, f64)> {
+/// Peak of each 10 ms frame from `from` to `to` seconds, in dBFS, with the
+/// time the frame starts.
+fn frame_peaks(samples: &[f32], rate: u32, from: f64, to: f64) -> Vec<(f64, f32)> {
+    let n = (rate as usize / 100).max(1);
+    let frames = samples.len() / n;
+    let a = ((from.max(0.0) * rate as f64) as usize / n).min(frames);
+    let b = ((to.max(0.0) * rate as f64) as usize / n).min(frames);
+    (a..b)
+        .map(|f| {
+            let peak = samples[f * n..(f + 1) * n].iter().fold(0f32, |m, v| m.max(v.abs()));
+            ((f * n) as f64 / rate as f64, 20.0 * peak.max(1e-6).log10())
+        })
+        .collect()
+}
+
+/// Apply a gate at `gate` dBFS to a line at [start, end]: `None` when its
+/// peaks stay below it, else the line trimmed to the sound that crosses it
+/// (plus a little room, as the cut points get).
+fn gated(samples: &[f32], rate: u32, gate: f32, start: f64, end: f64) -> Option<(f64, f64)> {
+    let peaks = frame_peaks(samples, rate, start, end);
+    // The line's loud part, so one click doesn't hold a quiet line open.
+    if percentile(peaks.iter().map(|p| p.1).collect(), 0.95)? < gate {
+        return None;
+    }
+    let first = peaks.iter().find(|p| p.1 >= gate)?.0;
+    let last = peaks.iter().rev().find(|p| p.1 >= gate)?.0 + 0.01;
+    let cfg = snap::SnapConfig::default();
+    Some(((first - cfg.pre_pad).max(start), (last + cfg.post_pad).min(end)))
+}
+
+/// What [`look_through`] found in one recording.
+struct Looked {
+    voice: Voice,
+    /// In REAPER's time for the file.
+    found: Vec<Found>,
+    /// How far REAPER's decode is shifted from ours.
+    shift: f64,
+    /// Lines left out because they stayed under the gate.
+    gated: usize,
+}
+
+/// Find the script's lines in one recording.
+fn look_through(script: &Script, job: &Job, engine: &transcribe::Engine, model: ModelKind, gate: Option<f32>, cancel: &AtomicBool, progress: &mut dyn FnMut(f32, &str)) -> Result<Looked> {
     let name = job.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let ing = audio::ingest(&job.path, cancel, |_, p| progress(p * 0.15, &format!("Reading {name}")))?;
     // Mostly-silent recordings (one character's stem from a multitrack session)
@@ -411,9 +462,10 @@ fn look_through(script: &Script, job: &Job, engine: &transcribe::Engine, model: 
     let dur = ing.duration();
     // The recording's loudest speech, to judge each line's level against.
     let loudest = percentile(frame_db(pcm.samples(), pcm.rate, 0.0, dur), 0.99).unwrap_or(0.0);
+    let mut under_gate = 0;
     let found = matches
         .iter()
-        .map(|m| {
+        .filter_map(|m| {
             let raw = (words[m.first_word].start, words[m.last_word].end);
             let lo = if m.first_word > 0 { words[m.first_word - 1].end } else { 0.0 };
             let hi = if m.last_word + 1 < words.len() { words[m.last_word + 1].start } else { dur.max(raw.1 + 1.0) };
@@ -422,6 +474,15 @@ fn look_through(script: &Script, job: &Job, engine: &transcribe::Engine, model: 
             // safely take in all of the sound around its words.
             if is_sparse {
                 (start, end) = sparse::widen_to_sound(&sound, start, end, lo, hi);
+            }
+            if let Some(g) = gate {
+                match gated(pcm.samples(), pcm.rate, g, start, end) {
+                    Some(span) => (start, end) = span,
+                    None => {
+                        under_gate += 1;
+                        return None;
+                    }
+                }
             }
             let level = percentile(frame_db(pcm.samples(), pcm.rate, raw.0, raw.1), 0.9).map_or(-120.0, |l| l - loudest);
             let map = token_words(&script.lines[idx[m.line]].spoken_text());
@@ -437,10 +498,10 @@ fn look_through(script: &Script, job: &Job, engine: &transcribe::Engine, model: 
                     }
                 }
             }
-            Found { line: idx[m.line], start: start + shift, end: end + shift, coverage: m.coverage, level, words: heard }
+            Some(Found { line: idx[m.line], start: start + shift, end: end + shift, coverage: m.coverage, level, words: heard })
         })
         .collect();
-    Ok((voice, found, shift))
+    Ok(Looked { voice, found, shift, gated: under_gate })
 }
 
 /// The result file, one record per line, fields split by tabs:
@@ -449,7 +510,7 @@ fn look_through(script: &Script, job: &Job, engine: &transcribe::Engine, model: 
 /// OK                                   (or ERR <message> and nothing else)
 /// S  speaker  name
 /// L  line  number  speaker  text
-/// F  file  voice  speaker  found  error  shift   voice: track | auto | all | none
+/// F  file  voice  speaker  found  error  shift  gated   voice: track | auto | all | none
 /// T  file  line  start  end  coverage  level  words
 /// ```
 ///
@@ -473,7 +534,7 @@ fn write_result(script: &Script, files: &[FileResult]) -> String {
             Some(Voice::All) => ("all", -1),
             None => ("none", -1),
         };
-        let _ = writeln!(o, "F\t{fi}\t{voice}\t{sp}\t{}\t{}\t{:.5}", f.found.len(), clean(f.error.as_deref().unwrap_or("")), f.shift);
+        let _ = writeln!(o, "F\t{fi}\t{voice}\t{sp}\t{}\t{}\t{:.5}\t{}", f.found.len(), clean(f.error.as_deref().unwrap_or("")), f.shift, f.gated);
         for t in &f.found {
             let words: Vec<String> = t.words.iter().map(|(i, a, b)| format!("{i}:{a:.3}:{b:.3}")).collect();
             let _ = writeln!(o, "T\t{fi}\t{}\t{:.4}\t{:.4}\t{:.3}\t{:.1}\t{}", t.line, t.start, t.end, t.coverage, t.level, words.join(","));
@@ -516,13 +577,13 @@ fn run(a: &Args, cancel: &AtomicBool) -> Result<String> {
         if cancel.load(Ordering::Relaxed) {
             bail!("cancelled");
         }
-        let res = look_through(&script, j, &engine, a.model, cancel, &mut |k, msg| prog.set(((before + k as f64 * size) / total) as f32, msg));
+        let res = look_through(&script, j, &engine, a.model, a.gate, cancel, &mut |k, msg| prog.set(((before + k as f64 * size) / total) as f32, msg));
         if cancel.load(Ordering::Relaxed) {
             bail!("cancelled");
         }
         files.push(match res {
-            Ok((voice, found, shift)) => FileResult { voice: Some(voice), found, shift, error: None },
-            Err(e) => FileResult { voice: None, found: Vec::new(), shift: 0.0, error: Some(format!("{e:#}")) },
+            Ok(l) => FileResult { voice: Some(l.voice), found: l.found, shift: l.shift, gated: l.gated, error: None },
+            Err(e) => FileResult { voice: None, found: Vec::new(), shift: 0.0, gated: 0, error: Some(format!("{e:#}")) },
         });
         before += size;
     }
@@ -569,7 +630,10 @@ mod tests {
     use super::*;
 
     fn script(src: &str) -> Script {
-        let p = std::env::temp_dir().join(format!("script-regions-test-{}.fountain", std::process::id()));
+        // Tests run in parallel, so each call needs its own file.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("script-regions-test-{}-{n}.fountain", std::process::id()));
         std::fs::write(&p, src).unwrap();
         let s = script::load(&p).unwrap();
         let _ = std::fs::remove_file(&p);
@@ -638,14 +702,30 @@ mod tests {
     fn result_format() {
         let s = script(SRC);
         let files = vec![
-            FileResult { voice: Some(Voice::Track(0)), found: vec![Found { line: 0, start: 1.0, end: 4.5, coverage: 1.0, level: -2.5, words: vec![(0, 1.1, 1.4), (2, 2.0, 2.3)] }], shift: 0.077, error: None },
-            FileResult { voice: None, found: vec![], shift: 0.0, error: Some("can't\tdecode".into()) },
+            FileResult { voice: Some(Voice::Track(0)), found: vec![Found { line: 0, start: 1.0, end: 4.5, coverage: 1.0, level: -2.5, words: vec![(0, 1.1, 1.4), (2, 2.0, 2.3)] }], shift: 0.077, gated: 2, error: None },
+            FileResult { voice: None, found: vec![], shift: 0.0, gated: 0, error: Some("can't\tdecode".into()) },
         ];
         let r = write_result(&s, &files);
         assert!(r.starts_with("OK\n"));
-        assert!(r.contains("\nF\t0\ttrack\t0\t1\t\t0.07700\n"));
+        assert!(r.contains("\nF\t0\ttrack\t0\t1\t\t0.07700\t2\n"));
         assert!(r.contains("\nT\t0\t0\t1.0000\t4.5000\t1.000\t-2.5\t0:1.100:1.400,2:2.000:2.300\n"));
-        assert!(r.contains("\nF\t1\tnone\t-1\t0\tcan't decode\t0.00000\n"));
+        assert!(r.contains("\nF\t1\tnone\t-1\t0\tcan't decode\t0.00000\t0\n"));
+    }
+
+    #[test]
+    fn gate_drops_quiet_lines_and_trims_loud_ones() {
+        // 1 s of silence, 1 s at -6 dBFS, 1 s at -40 dBFS, at 1 kHz.
+        let rate = 1000;
+        let mut s = vec![0.0f32; 1000];
+        s.extend((0..1000).map(|i| if i % 2 == 0 { 0.5 } else { -0.5 }));
+        s.extend((0..1000).map(|i| if i % 2 == 0 { 0.01 } else { -0.01 }));
+        // The quiet second is under a -30 dB gate; over a -50 dB one.
+        assert!(gated(&s, rate, -30.0, 2.0, 3.0).is_none());
+        assert!(gated(&s, rate, -50.0, 2.0, 3.0).is_some());
+        // A line spanning silence and the loud second is trimmed to it.
+        let (a, b) = gated(&s, rate, -30.0, 0.0, 2.9).unwrap();
+        assert!((a - 0.94).abs() < 0.011, "{a}");
+        assert!((b - 2.15).abs() < 0.011, "{b}");
     }
 
     #[test]

@@ -60,11 +60,12 @@ opens:
 | Pad before / after | Seconds of room around the speech (Other... takes any value). Seconds timing only. |
 | Speech model | Accurate (large-v3-turbo) or Fast (base.en). |
 | Items | All items, or only the selected ones. |
-| Tracks | Tick the tracks to read; all are on at first. The choice is kept per project. |
+| Tracks | Tick the tracks to read; all are on at first, and the choice is kept per project. Tracks selected in REAPER (when the window opens, or selected while it's open) tick just those; a selected folder counts for the tracks in it. |
 | Earlier regions | Replace them: removes the regions this action made last time first. Other regions are never touched. |
 | Line numbers | On puts the line's number in front of each region name (`12 Bartender: ...`). Off by default. |
 | Long lines | Full text (default), or cut to the first 8 words. |
 | Spliced lines | A line cut into pieces across items: join the pieces into one region (default), or a region per piece named with the words it plays (`Umbra: What if I went...`, `Umbra: ...and forgot about all of this?`). |
+| Gate | Type a peak level in dB (like `-45`); leave empty for off. A line whose peaks stay below it is ignored, and the rest are trimmed to where the sound crosses it. Handy for bleed and room noise. It's applied after listening, so changing it doesn't transcribe again. |
 
 The screenplay can be a PDF, Final Draft (.fdx), Fountain, or a text file
 written either as a screenplay or as `NAME: line` paragraphs.
