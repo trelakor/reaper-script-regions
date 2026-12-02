@@ -1,5 +1,5 @@
 -- @description Script Regions: a region for every screenplay line spoken in the project's recordings
--- @version 0.1.1
+-- @version 0.1.2
 -- @about
 --   Choose a screenplay (PDF, Final Draft, Fountain or text). Every recording
 --   used by the project's items is transcribed with local Whisper (through the
@@ -96,8 +96,8 @@ function ui.ask_script()
   return path
 end
 
-local DEFAULTS = { timing = "seconds", snap = "beat", pad_before = "0", pad_after = "0", model = "accurate", items = "all", replace = "yes", numbers = "no", shorten = "no" }
-local FIELDS = { "timing", "snap", "pad_before", "pad_after", "model", "items", "replace", "numbers", "shorten" }
+local DEFAULTS = { timing = "seconds", snap = "beat", pad_before = "0", pad_after = "0", model = "accurate", items = "all", replace = "yes", numbers = "no", shorten = "no", spliced = "join" }
+local FIELDS = { "timing", "snap", "pad_before", "pad_after", "model", "items", "replace", "numbers", "shorten", "spliced" }
 
 -- What each field accepts, to throw out saved values that no longer fit.
 local VALID = {
@@ -108,6 +108,7 @@ local VALID = {
   replace = { yes = true, no = true },
   numbers = { yes = true, no = true },
   shorten = { yes = true, no = true },
+  spliced = { join = true, split = true },
 }
 
 -- The last choices, falling back to the defaults for anything missing or stale.
@@ -205,6 +206,7 @@ local ROWS = {
   { key = "replace", label = "Earlier regions", choices = { { "yes", "Replace them" }, { "no", "Keep them" } } },
   { key = "numbers", label = "Line numbers", choices = { { "no", "Off" }, { "yes", "On  (12 Bartender: ...)" } } },
   { key = "shorten", label = "Long lines", choices = { { "no", "Full text" }, { "yes", "First 8 words..." } } },
+  { key = "spliced", label = "Spliced lines", choices = { { "join", "Join the pieces into one region" }, { "split", "A region per piece, with its words" } } },
 }
 
 local function row_choices(row, v)
@@ -442,6 +444,7 @@ local function parse_options(o)
     replace = pick(o.replace, { "yes", "no" }, "yes") == "yes",
     numbers = pick(o.numbers, { "yes", "no" }, "no") == "yes",
     shorten = pick(o.shorten, { "yes", "no" }, "no") == "yes",
+    join = pick(o.spliced, { "join", "split" }, "join") == "join",
     tracks = o.tracks, -- GUID set; nil means every track
   }
 end
@@ -522,7 +525,12 @@ local function parse_result(text)
     elseif kind == "F" then
       r.files[tonumber(f[2])] = { voice = f[3], speaker = tonumber(f[4]), found = tonumber(f[5]), error = f[6] or "", shift = tonumber(f[7]) or 0 }
     elseif kind == "T" then
-      r.takes[#r.takes + 1] = { file = tonumber(f[2]), line = tonumber(f[3]), start = tonumber(f[4]), stop = tonumber(f[5]) }
+      local words = {}
+      for w in (f[8] or ""):gmatch("[^,]+") do
+        local i, a, b = w:match("^(%d+):([^:]+):([^:]+)$")
+        if i then words[#words + 1] = { i = tonumber(i), s = tonumber(a), e = tonumber(b) } end
+      end
+      r.takes[#r.takes + 1] = { file = tonumber(f[2]), line = tonumber(f[3]), start = tonumber(f[4]), stop = tonumber(f[5]), level = tonumber(f[7]) or 0, words = words }
     end
   end
   return r
@@ -584,6 +592,21 @@ local function remove_previous()
   return gone
 end
 
+-- How much quieter (dB) a line must be than another line playing at the same
+-- time on another track to count as that track's mic hearing the other actor.
+local BLEED_DB = 8
+
+-- The words of `text` from index `first` to `last` (0-based, as the helper
+-- counts them), with "..." where the line goes on.
+local function words_of(text, first, last)
+  local w = {}
+  for x in text:gmatch("%S+") do w[#w + 1] = x end
+  local part = table.concat(w, " ", first + 1, math.min(last + 1, #w))
+  if first > 0 and part:sub(1, 3) ~= "..." then part = "..." .. part end
+  if last + 1 < #w and part:sub(-3) ~= "..." then part = part .. "..." end
+  return part
+end
+
 -- Turn the helper's takes (seconds into each file) into regions on the timeline.
 local function plan_regions(files, r, opt)
   local by_file = {}
@@ -593,37 +616,139 @@ local function plan_regions(files, r, opt)
       table.insert(by_file[t.file], t)
     end
   end
+
+  -- 1. Each piece of a take an item plays.
   local found = {}
   for fi, f in ipairs(files) do
     local takes = by_file[fi - 1] or {}
     for _, it in ipairs(f.items) do
       -- The part of the file this item plays, and the take that fills most of it.
       local a, b = it.offs, it.offs + it.len * it.rate
+      local function at(t) return it.pos + (t - a) / it.rate end
       local best, best_ov = nil, 0
       for _, t in ipairs(takes) do
         local ov = math.min(t.stop, b) - math.max(t.start, a)
         if ov > best_ov then best, best_ov = t, ov end
       end
-      -- A take counts when most of it shows. So does the item's main take when
-      -- the item was trimmed to part of it.
+      local here = {}
       for _, t in ipairs(takes) do
         local vs, ve = math.max(t.start, a), math.min(t.stop, b)
-        if ve > vs and (ve - vs >= 0.6 * (t.stop - t.start) or (t == best and ve - vs >= 0.3 * (b - a))) then
-          found[#found + 1] = { line = t.line, start = it.pos + (vs - a) / it.rate, stop = it.pos + (ve - a) / it.rate }
+        if ve > vs then
+          -- The take's words that play here (their middle inside the item).
+          local heard, first, last, ws, we = 0, nil, nil, nil, nil
+          for _, w in ipairs(t.words) do
+            if (w.s + w.e) / 2 >= a and (w.s + w.e) / 2 <= b then
+              heard = heard + 1
+              first, last = math.min(first or w.i, w.i), math.max(last or w.i, w.i)
+              ws, we = math.min(ws or w.s, w.s), math.max(we or w.e, w.e)
+            end
+          end
+          -- A piece counts when most of the take shows, when the item was
+          -- trimmed to part of its main take, or when it plays a few of the
+          -- line's words or a good share of them. A word or two is a weak
+          -- piece: kept only when it carries on another piece of the line.
+          -- (Whisper's word times can be a little off, so time counts too.)
+          local share = (ve - vs) / math.max(t.stop - t.start, 1e-6)
+          local strong = share >= 0.6 or (t == best and ve - vs >= 0.3 * (b - a))
+            or (#t.words > 0 and (heard >= 3 or heard >= 0.4 * #t.words))
+          local weak = heard > 0
+          if strong or weak then
+            here[#here + 1] = {
+              line = t.line, file = fi, level = t.level,
+              start = at(vs), stop = at(ve),
+              -- Where the piece's words are, to keep neighbours off them.
+              words_from = at(math.max(ws or vs, a)), words_to = at(math.min(we or ve, b)),
+              first = first, last = last,
+              whole = heard == #t.words or heard == 0 or share >= 0.9,
+              weak = not strong,
+            }
+          end
         end
+      end
+      -- An item that plays a line whole: bits of other readings of that line
+      -- at its edges are spill, not pieces.
+      local whole = {}
+      for _, g in ipairs(here) do if g.whole then whole[g.line] = true end end
+      for _, g in ipairs(here) do
+        if g.whole or not whole[g.line] then found[#found + 1] = g end
       end
     end
   end
   table.sort(found, function(x, y) if x.start ~= y.start then return x.start < y.start end return x.line < y.line end)
 
-  -- Items stacked on the same audio (lanes, copies) would repeat a region.
-  local out = {}
-  for _, g in ipairs(found) do
-    local dup = false
-    for k = #out, math.max(1, #out - 8), -1 do
-      if out[k].line == g.line and math.abs(out[k].start - g.start) < 0.01 then dup = true break end
+  -- 2. Pieces at the same time. One line twice (copies of a recording, two mics
+  -- on one voice): keep the louder. Two lines on different tracks with one much
+  -- quieter: that's the other actor bleeding into its mic, so drop it.
+  local drop = {}
+  for i = 1, #found do
+    local x = found[i]
+    for j = i + 1, #found do
+      local y = found[j]
+      if y.start >= x.stop then break end
+      if not drop[i] and not drop[j] then
+        local ov = math.min(x.stop, y.stop) - y.start
+        if ov >= 0.5 * math.min(x.stop - x.start, y.stop - y.start) then
+          if x.line == y.line then
+            drop[y.level > x.level + 0.5 and i or j] = true
+          elseif x.file ~= y.file and math.abs(x.level - y.level) >= BLEED_DB
+            and ov >= 0.5 * math.max(x.stop - x.start, y.stop - y.start) then
+            -- Bleed lines up with what it bleeds from both ways; a short line
+            -- laid over a long one is just overlapping dialogue.
+            drop[x.level < y.level and i or j] = true
+          end
+        end
+      end
     end
-    if not dup then out[#out + 1] = g end
+  end
+
+  if ui.debug then
+    for i, g in ipairs(found) do
+      ui.debug(string.format("piece %7.2f %7.2f line %d file %d level %.1f words %s-%s whole %s weak %s%s", g.start, g.stop, g.line, g.file, g.level, tostring(g.first), tostring(g.last), tostring(g.whole), tostring(g.weak), drop[i] and " DROPPED" or ""))
+    end
+  end
+
+  -- 3. Pieces of one line cut apart: join them into one region, or keep a
+  -- region per piece. They join when each picks up later in the line and
+  -- nothing else from the same recording comes between.
+  local pieces = {}
+  for i, g in ipairs(found) do
+    if not drop[i] then
+      -- The piece this one carries on: same line, later in it. When joining,
+      -- a piece touching another of its line joins it too ("No. No.").
+      local prev, touching
+      for k = #pieces, 1, -1 do
+        local o = pieces[k]
+        if g.start - o.stop > 4 then break end
+        if o.line == g.line then
+          if o.first and g.first and g.first > o.first and not (o.whole and g.whole) then prev = o end
+          touching = g.start - o.stop <= 0.25 and o
+          break
+        end
+        if o.file == g.file then break end
+      end
+      if opt.join then prev = prev or touching end
+      if prev and opt.join then
+        prev.stop, prev.words_to = math.max(prev.stop, g.stop), math.max(prev.words_to, g.words_to)
+        prev.first, prev.last = prev.first or g.first, math.max(prev.last or -1, g.last or -1)
+        prev.weak = prev.weak and g.weak
+      else
+        if prev then prev.next, g.prev = g, prev end
+        pieces[#pieces + 1] = g
+      end
+    end
+  end
+  local out = {}
+  for _, g in ipairs(pieces) do
+    if not g.weak or (g.prev and not g.prev.weak) or (g.next and not g.next.weak) then out[#out + 1] = g end
+  end
+
+  -- 4. Don't let a region run into the next line's words.
+  for i = 1, #out - 1 do
+    local x, y = out[i], out[i + 1]
+    if x.line ~= y.line and x.stop > y.start and x.words_to <= y.words_from then
+      local c = math.min(x.stop, math.max(y.start, (x.words_to + y.words_from) / 2))
+      x.stop, y.start = c, c
+    end
   end
 
   for _, g in ipairs(out) do
@@ -634,7 +759,9 @@ local function plan_regions(files, r, opt)
     end
     local line = r.lines[g.line]
     local who = title_case(r.speakers[line.speaker] or "")
-    g.name = string.format("%s%s: %s", opt.numbers and (line.number .. " ") or "", who, opt.shorten and snippet(line.text, 8) or line.text)
+    local text = line.text
+    if not opt.join and not g.whole and g.first then text = words_of(line.text, g.first, g.last) end
+    g.name = string.format("%s%s: %s", opt.numbers and (line.number .. " ") or "", who, opt.shorten and snippet(text, 8) or text)
     local c = PALETTE[(line.speaker % #PALETTE) + 1]
     g.color = reaper.ColorToNative(c[1], c[2], c[3]) | 0x1000000
   end

@@ -23,7 +23,7 @@
 #![windows_subsystem = "windows"]
 
 use anyhow::{Context, Result, anyhow, bail};
-use outtakes_core::align::{self, AlignConfig, TakeMatch};
+use outtakes_core::align::{self, AlignConfig, Op, TakeMatch};
 use outtakes_core::audio::{self, Pcm, snap};
 use outtakes_core::script::{self, Script};
 use outtakes_core::transcribe::{self, ModelKind, Word, setup};
@@ -238,6 +238,12 @@ struct Found {
     start: f64,
     end: f64,
     coverage: f32,
+    /// How loud the line is against the loudest speech in the recording, in
+    /// dB. A mic's own actor sits near 0, another actor bleeding in far below.
+    level: f32,
+    /// The line's words that were heard: (word index in the line's text,
+    /// start, end), in order.
+    words: Vec<(usize, f64, f64)>,
 }
 
 struct FileResult {
@@ -322,6 +328,34 @@ fn match_lines(script: &Script, words: &[Word], hint: Option<usize>, iso: &dyn F
     (Voice::Auto(sp), idx, m)
 }
 
+/// For each token `align::normalize` makes of `text`, the index of the
+/// whitespace-separated word it came from.
+fn token_words(text: &str) -> Vec<usize> {
+    text.split_whitespace().enumerate().flat_map(|(i, w)| std::iter::repeat_n(i, align::normalize(w).len())).collect()
+}
+
+/// Loudness of each 10 ms frame from `from` to `to` seconds, in dB.
+fn frame_db(samples: &[f32], rate: u32, from: f64, to: f64) -> Vec<f32> {
+    let n = (rate as usize / 100).max(1);
+    let frames = samples.len() / n;
+    let a = ((from.max(0.0) * rate as f64) as usize / n).min(frames);
+    let b = ((to.max(0.0) * rate as f64) as usize / n).min(frames);
+    (a..b)
+        .map(|f| {
+            let s = &samples[f * n..(f + 1) * n];
+            10.0 * (s.iter().map(|v| v * v).sum::<f32>() / n as f32).max(1e-12).log10()
+        })
+        .collect()
+}
+
+fn percentile(mut v: Vec<f32>, p: f32) -> Option<f32> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f32::total_cmp);
+    Some(v[((v.len() - 1) as f32 * p) as usize])
+}
+
 /// Returns who was speaking, the lines found (in REAPER's time for the file),
 /// and how far REAPER's decode is shifted from ours.
 fn look_through(script: &Script, job: &Job, engine: &transcribe::Engine, model: ModelKind, cancel: &AtomicBool, progress: &mut dyn FnMut(f32, &str)) -> Result<(Voice, Vec<Found>, f64)> {
@@ -375,6 +409,8 @@ fn look_through(script: &Script, job: &Job, engine: &transcribe::Engine, model: 
     let (voice, idx, matches) = match_lines(script, &words, hint, &iso);
     let shift = reaper_shift(&pcm, &job.probes).unwrap_or(0.0);
     let dur = ing.duration();
+    // The recording's loudest speech, to judge each line's level against.
+    let loudest = percentile(frame_db(pcm.samples(), pcm.rate, 0.0, dur), 0.99).unwrap_or(0.0);
     let found = matches
         .iter()
         .map(|m| {
@@ -387,7 +423,21 @@ fn look_through(script: &Script, job: &Job, engine: &transcribe::Engine, model: 
             if is_sparse {
                 (start, end) = sparse::widen_to_sound(&sound, start, end, lo, hi);
             }
-            Found { line: idx[m.line], start: start + shift, end: end + shift, coverage: m.coverage }
+            let level = percentile(frame_db(pcm.samples(), pcm.rate, raw.0, raw.1), 0.9).map_or(-120.0, |l| l - loudest);
+            let map = token_words(&script.lines[idx[m.line]].spoken_text());
+            let mut heard: Vec<(usize, f64, f64)> = Vec::new();
+            for op in &m.ops {
+                if let Op::Match { s, w, .. } = op
+                    && let Some(&i) = map.get(*s)
+                {
+                    let (a, b) = (words[*w].start + shift, words[*w].end + shift);
+                    match heard.last_mut() {
+                        Some(last) if last.0 == i => last.2 = last.2.max(b),
+                        _ => heard.push((i, a, b)),
+                    }
+                }
+            }
+            Found { line: idx[m.line], start: start + shift, end: end + shift, coverage: m.coverage, level, words: heard }
         })
         .collect();
     Ok((voice, found, shift))
@@ -400,8 +450,13 @@ fn look_through(script: &Script, job: &Job, engine: &transcribe::Engine, model: 
 /// S  speaker  name
 /// L  line  number  speaker  text
 /// F  file  voice  speaker  found  error  shift   voice: track | auto | all | none
-/// T  file  line  start  end  coverage        start/end: seconds into the file
+/// T  file  line  start  end  coverage  level  words
 /// ```
+///
+/// T times are seconds into the file. `level` is in dB against the
+/// recording's loudest speech. `words` lists the line's words heard,
+/// `index:start:end` joined by `,` (index into the line's text split on
+/// whitespace).
 fn write_result(script: &Script, files: &[FileResult]) -> String {
     let clean = |s: &str| s.replace(['\t', '\r', '\n'], " ");
     let mut o = String::from("OK\n");
@@ -420,7 +475,8 @@ fn write_result(script: &Script, files: &[FileResult]) -> String {
         };
         let _ = writeln!(o, "F\t{fi}\t{voice}\t{sp}\t{}\t{}\t{:.5}", f.found.len(), clean(f.error.as_deref().unwrap_or("")), f.shift);
         for t in &f.found {
-            let _ = writeln!(o, "T\t{fi}\t{}\t{:.4}\t{:.4}\t{:.3}", t.line, t.start, t.end, t.coverage);
+            let words: Vec<String> = t.words.iter().map(|(i, a, b)| format!("{i}:{a:.3}:{b:.3}")).collect();
+            let _ = writeln!(o, "T\t{fi}\t{}\t{:.4}\t{:.4}\t{:.3}\t{:.1}\t{}", t.line, t.start, t.end, t.coverage, t.level, words.join(","));
         }
     }
     o
@@ -582,13 +638,21 @@ mod tests {
     fn result_format() {
         let s = script(SRC);
         let files = vec![
-            FileResult { voice: Some(Voice::Track(0)), found: vec![Found { line: 0, start: 1.0, end: 4.5, coverage: 1.0 }], shift: 0.077, error: None },
+            FileResult { voice: Some(Voice::Track(0)), found: vec![Found { line: 0, start: 1.0, end: 4.5, coverage: 1.0, level: -2.5, words: vec![(0, 1.1, 1.4), (2, 2.0, 2.3)] }], shift: 0.077, error: None },
             FileResult { voice: None, found: vec![], shift: 0.0, error: Some("can't\tdecode".into()) },
         ];
         let r = write_result(&s, &files);
         assert!(r.starts_with("OK\n"));
         assert!(r.contains("\nF\t0\ttrack\t0\t1\t\t0.07700\n"));
-        assert!(r.contains("\nT\t0\t0\t1.0000\t4.5000\t1.000\n"));
+        assert!(r.contains("\nT\t0\t0\t1.0000\t4.5000\t1.000\t-2.5\t0:1.100:1.400,2:2.000:2.300\n"));
         assert!(r.contains("\nF\t1\tnone\t-1\t0\tcan't decode\t0.00000\n"));
+    }
+
+    #[test]
+    fn tokens_map_back_to_words() {
+        // The dash makes no token; "and/or" and "Old-fashioned" make two each.
+        assert_eq!(token_words("It's fine — and/or Old-fashioned"), vec![0, 1, 3, 3, 4, 4]);
+        let text = "It's fine — and/or Old-fashioned";
+        assert_eq!(token_words(text).len(), align::normalize(text).len());
     }
 }
