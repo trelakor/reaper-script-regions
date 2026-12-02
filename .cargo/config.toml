@@ -1,0 +1,5 @@
+# Link the C runtime statically, so the helper (and its installer) starts on a
+# PC without the Visual C++ runtime; the installer then offers to add it for
+# the Whisper engine, which does need it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

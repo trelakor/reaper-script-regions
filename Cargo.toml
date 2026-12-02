@@ -1,0 +1,33 @@
+[package]
+name = "script-regions"
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+description = "Helper for the Script Regions REAPER action: finds where each screenplay line is spoken in a set of recordings."
+
+[[bin]]
+name = "script-regions"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+hound = "3.5.1"
+# Screenplay import, decoding, local Whisper and take matching, shared with Outtakes.
+outtakes-core = { path = "../outtakes/crates/core" }
+serde_json = "1.0.154"
+
+[profile.quick]
+inherits = "dev"
+opt-level = 1
+debug = "line-tables-only"
+incremental = true
+
+[profile.quick.package."*"]
+opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

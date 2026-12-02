@@ -1,0 +1,54 @@
+-- Runs Script Regions inside REAPER without any dialogs, then saves the project
+-- and quits. Driven by tests/smoke.py through environment variables:
+--   SR_ROOT    repository root
+--   SR_SCRIPT  screenplay to use
+--   SR_TIMING  seconds | beats
+--   SR_SNAP    beat | grid | bar
+--   SR_LOG     file to write messages to
+
+local log_path = os.getenv("SR_LOG")
+
+local function log(text)
+  local f = io.open(log_path, "ab")
+  if f then f:write(text, "\n") f:close() end
+end
+
+local function quit()
+  reaper.Main_SaveProject(0, false)
+  reaper.Main_OnCommand(40004, 0) -- File: Quit REAPER
+end
+
+local started = reaper.time_precise()
+local function watchdog()
+  if reaper.time_precise() - started > 600 then
+    log("TIMEOUT")
+    return quit()
+  end
+  reaper.defer(watchdog)
+end
+watchdog()
+
+SCRIPT_REGIONS_TEST = {
+  ask_script = function() return os.getenv("SR_SCRIPT") end,
+  ask_options = function(done)
+    done { timing = os.getenv("SR_TIMING"), snap = os.getenv("SR_SNAP") or "beat", pad_before = "0", pad_after = "0", model = "accurate", items = "all", replace = "yes", numbers = os.getenv("SR_NUMBERS") or "yes" }
+  end,
+  message = function(text)
+    log("MESSAGE " .. text)
+    if text:find("^Couldn't") or text:find("missing") then quit() end
+  end,
+  confirm = function(text)
+    log("CONFIRM " .. text)
+    return false
+  end,
+  -- SR_WINDOW=1 keeps the real progress window.
+  progress_window = os.getenv("SR_WINDOW") ~= "1" and function()
+    return { frac = 0, msg = "", draw = function() return nil end, close = function() end }
+  end or nil,
+  finished = function(plan)
+    log("FINISHED " .. #plan)
+    quit()
+  end,
+}
+
+dofile(os.getenv("SR_ROOT") .. "/reaper/Script Regions.lua")
