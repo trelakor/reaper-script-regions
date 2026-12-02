@@ -65,6 +65,7 @@ opens:
 | Line numbers | On puts the line's number in front of each region name (`12 Bartender: ...`). Off by default. |
 | Long lines | Full text (default), or cut to the first 8 words. |
 | Spliced lines | A line cut into pieces across items: join the pieces into one region (default), or a region per piece named with the words it plays (`Umbra: What if I went...`, `Umbra: ...and forgot about all of this?`). |
+| Overlapping lines | Stack in separate lanes (default): regions that overlap go one above another in their own ruler lanes ("Script Regions 2", "Script Regions 3"...) under the regions lane, instead of on top of each other. Or keep them all in one lane. Needs REAPER 7.62 or newer; older versions put everything in one lane and grey this out. |
 | Gate | Type a peak level in dB (like `-45`); leave empty for off. A line whose peaks stay below it is ignored, and the rest are trimmed to where the sound crosses it. Handy for bleed and room noise. It's applied after listening, so changing it doesn't transcribe again. |
 
 The screenplay can be a PDF, Final Draft (.fdx), Fountain, or a text file

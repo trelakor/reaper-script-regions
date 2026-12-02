@@ -7,7 +7,7 @@
 --   SR_LOG     file to write messages to
 --   SR_NUMBERS, SR_SHORTEN  yes | no (region name options)
 --   SR_SKIP_TRACK  name of a track to leave out
---   SR_SPLICED join | split, SR_GATE  dB (or off)
+--   SR_SPLICED join | split, SR_GATE  dB (or off), SR_LANES  stack | same
 
 local log_path = os.getenv("SR_LOG")
 
@@ -44,7 +44,7 @@ SCRIPT_REGIONS_TEST = {
         if name ~= skip then tracks[reaper.GetTrackGUID(tr)] = true end
       end
     end
-    done { timing = os.getenv("SR_TIMING"), snap = os.getenv("SR_SNAP") or "beat", pad_before = "0", pad_after = "0", model = "accurate", items = "all", replace = "yes", numbers = os.getenv("SR_NUMBERS") or "yes", shorten = os.getenv("SR_SHORTEN") or "no", spliced = os.getenv("SR_SPLICED") or "join", gate = os.getenv("SR_GATE") or "off", tracks = tracks }
+    done { timing = os.getenv("SR_TIMING"), snap = os.getenv("SR_SNAP") or "beat", pad_before = "0", pad_after = "0", model = "accurate", items = "all", replace = "yes", numbers = os.getenv("SR_NUMBERS") or "yes", shorten = os.getenv("SR_SHORTEN") or "no", spliced = os.getenv("SR_SPLICED") or "join", gate = os.getenv("SR_GATE") or "off", lanes = os.getenv("SR_LANES") or "stack", tracks = tracks }
   end,
   message = function(text)
     log("MESSAGE " .. text)

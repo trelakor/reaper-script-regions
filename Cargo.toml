@@ -1,6 +1,6 @@
 [package]
 name = "script-regions"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 license = "UNLICENSED"
 description = "Helper for the Script Regions REAPER action: finds where each screenplay line is spoken in a set of recordings."

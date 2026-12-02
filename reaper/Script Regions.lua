@@ -1,5 +1,5 @@
 -- @description Script Regions: a region for every screenplay line spoken in the project's recordings
--- @version 0.1.3
+-- @version 0.1.4
 -- @about
 --   Choose a screenplay (PDF, Final Draft, Fountain or text). Every recording
 --   used by the project's items is transcribed with local Whisper (through the
@@ -26,6 +26,9 @@
 
 local NAME = "Script Regions"
 local EXT = "ScriptRegions"
+-- Ruler lanes (REAPER 7.62 and newer) let overlapping regions sit one above
+-- another instead of on top of each other.
+local HAS_LANES = reaper.AddRegionOrMarker ~= nil and reaper.SetRegionOrMarkerInfo_Value ~= nil
 local SEP = package.config:sub(1, 1)
 
 local function here()
@@ -96,8 +99,8 @@ function ui.ask_script()
   return path
 end
 
-local DEFAULTS = { timing = "seconds", snap = "beat", pad_before = "0", pad_after = "0", model = "accurate", items = "all", replace = "yes", numbers = "no", shorten = "no", spliced = "join", gate = "off" }
-local FIELDS = { "timing", "snap", "pad_before", "pad_after", "model", "items", "replace", "numbers", "shorten", "spliced", "gate" }
+local DEFAULTS = { timing = "seconds", snap = "beat", pad_before = "0", pad_after = "0", model = "accurate", items = "all", replace = "yes", numbers = "no", shorten = "no", spliced = "join", gate = "off", lanes = "stack" }
+local FIELDS = { "timing", "snap", "pad_before", "pad_after", "model", "items", "replace", "numbers", "shorten", "spliced", "gate", "lanes" }
 
 -- What each field accepts, to throw out saved values that no longer fit.
 local VALID = {
@@ -109,6 +112,7 @@ local VALID = {
   numbers = { yes = true, no = true },
   shorten = { yes = true, no = true },
   spliced = { join = true, split = true },
+  lanes = { stack = true, same = true },
 }
 
 -- The last choices, falling back to the defaults for anything missing or stale.
@@ -209,6 +213,7 @@ local ROWS = {
   { key = "numbers", label = "Line numbers", choices = { { "no", "Off" }, { "yes", "On  (12 Bartender: ...)" } } },
   { key = "shorten", label = "Long lines", choices = { { "no", "Full text" }, { "yes", "First 8 words..." } } },
   { key = "spliced", label = "Spliced lines", choices = { { "join", "Join the pieces into one region" }, { "split", "A region per piece, with its words" } } },
+  { key = "lanes", label = "Overlapping lines", needs_lanes = true, choices = { { "stack", "Stack in separate lanes" }, { "same", "Keep in one lane" } } },
   { key = "gate", label = "Gate", text = true, placeholder = "Off  (type a level, like -45)", hint = "quieter peaks are ignored" },
 }
 
@@ -396,7 +401,7 @@ function ui.ask_options(done)
     local open
     for i, row in ipairs(ROWS) do
       local y = PAD + (i - 1) * ROW_H
-      local on = not row.when or row.when == cur.timing
+      local on = (not row.when or row.when == cur.timing) and (not row.needs_lanes or HAS_LANES)
       local over = on and inside(fx, y, fw, FIELD_H)
       local k = on and 0.75 or 0.42
       gfx.set(k, k, k) text_at(row.label, PAD, y, FIELD_H)
@@ -425,7 +430,7 @@ function ui.ask_options(done)
         local ax, ay = fx + fw - 20, y + math.floor(FIELD_H / 2) - 2
         gfx.set(0.7, 0.7, 0.7) gfx.triangle(ax, ay, ax + 8, ay, ax + 4, ay + 4)
       else
-        gfx.set(0.42, 0.42, 0.42) text_at("only with " .. row.when .. " timing", fx + 10, y, FIELD_H)
+        gfx.set(0.42, 0.42, 0.42) text_at(row.when and ("only with " .. row.when .. " timing") or "needs REAPER 7.62 or newer", fx + 10, y, FIELD_H)
       end
       if over and released and not row.text then open = { row, fx, y + FIELD_H } end
     end
@@ -525,6 +530,7 @@ local function parse_options(o)
     shorten = pick(o.shorten, { "yes", "no" }, "no") == "yes",
     join = pick(o.spliced, { "join", "split" }, "join") == "join",
     gate = tonumber(o.gate) and -math.abs(tonumber(o.gate)) or nil, -- dBFS; nil is off
+    lanes = HAS_LANES and pick(o.lanes, { "stack", "same" }, "stack") == "stack",
     tracks = o.tracks, -- GUID set; nil means every track
   }
 end
@@ -848,27 +854,106 @@ local function plan_regions(files, r, opt)
   return out
 end
 
+-- Put each region in the lowest layer that's free where it starts, so ones
+-- that overlap end up one above another. Returns how many layers it takes.
+local function stack(plan)
+  local order = {}
+  for i = 1, #plan do order[i] = i end
+  table.sort(order, function(x, y) return plan[x].start < plan[y].start end)
+  local ends, layers = {}, 1
+  for _, i in ipairs(order) do
+    local g = plan[i]
+    local k = 1
+    while ends[k] and ends[k] > g.start + 1e-6 do k = k + 1 end
+    ends[k], g.layer = g.stop, k
+    layers = math.max(layers, k)
+  end
+  return layers
+end
+
+local function lane_count() return math.floor(reaper.GetSetProjectInfo(0, "RULER_LANE_COUNT", 0, false)) end
+
+local function lane_named(name)
+  for i = 0, lane_count() - 1 do
+    local _, x = reaper.GetSetProjectInfo_String(0, "RULER_LANE_NAME:" .. i, "", false)
+    if x == name then return i end
+  end
+end
+
+-- The lane new regions go in.
+local function region_lane()
+  for i = 0, lane_count() - 1 do
+    if math.floor(reaper.GetSetProjectInfo(0, "RULER_LANE_DEFAULT:" .. i, 0, false)) & 1 == 1 then return i end
+  end
+  return 0
+end
+
+local function layer_name(k) return NAME .. " " .. k end
+
+-- The ruler lane for each layer: the regions lane, then lanes of our own
+-- ("Script Regions 2", "Script Regions 3"...) right under it, made the first
+-- time they're needed. When the earlier regions were replaced, ours that
+-- aren't needed this time are hidden (they'd be empty).
+local function layer_lanes(layers, hide_unused)
+  for k = 2, layers do
+    if not lane_named(layer_name(k)) then
+      local n = lane_count()
+      reaper.GetSetProjectInfo(0, "RULER_LANE_ORDER:" .. n, -1, true)
+      reaper.GetSetProjectInfo_String(0, "RULER_LANE_NAME:" .. n, layer_name(k), true)
+      local above = k == 2 and region_lane() or lane_named(layer_name(k - 1))
+      if above and above + 1 < n then reaper.GetSetProjectInfo(0, "RULER_LANE_ORDER:" .. n, above + 1, true) end
+    end
+  end
+  local lanes = { region_lane() }
+  for k = 2, layers do lanes[k] = lane_named(layer_name(k)) end
+  local k = 2
+  while true do
+    local i = lane_named(layer_name(k))
+    if not i then break end
+    if k <= layers then
+      reaper.GetSetProjectInfo(0, "RULER_LANE_HIDDEN:" .. i, 0, true)
+    elseif hide_unused then
+      reaper.GetSetProjectInfo(0, "RULER_LANE_HIDDEN:" .. i, 1, true)
+    end
+    k = k + 1
+  end
+  return lanes
+end
+
+-- Returns how many earlier regions were removed and how many lanes the new
+-- ones take.
 local function make_regions(plan, opt)
   reaper.Undo_BeginBlock()
   reaper.PreventUIRefresh(1)
   local removed = opt.replace and remove_previous() or 0
+  local layers = opt.lanes and stack(plan) or 1
+  local lanes = HAS_LANES and layer_lanes(layers, opt.replace) or nil
   local saved = {}
   if not opt.replace then
     local _, prev = reaper.GetProjExtState(0, EXT, "regions")
     saved[1] = prev ~= "" and prev or nil
   end
   for _, g in ipairs(plan) do
-    local idx = reaper.AddProjectMarker2(0, true, g.start, g.stop, g.name, -1, g.color)
-    if idx >= 0 then saved[#saved + 1] = idx .. "\t" .. g.name end
+    local idx
+    if HAS_LANES then
+      local m = reaper.AddRegionOrMarker(0, true, g.start, g.stop, g.name, -1, g.color)
+      if m then
+        if lanes and lanes[g.layer] then reaper.SetRegionOrMarkerInfo_Value(0, m, "I_LANENUMBER", lanes[g.layer]) end
+        idx = math.floor(reaper.GetRegionOrMarkerInfo_Value(0, m, "I_NUMBER"))
+      end
+    else
+      idx = reaper.AddProjectMarker2(0, true, g.start, g.stop, g.name, -1, g.color)
+    end
+    if idx and idx >= 0 then saved[#saved + 1] = idx .. "\t" .. g.name end
   end
   reaper.SetProjExtState(0, EXT, "regions", table.concat(saved, "\n"))
   reaper.PreventUIRefresh(-1)
   reaper.UpdateTimeline()
   reaper.Undo_EndBlock(NAME, -1)
-  return removed
+  return removed, layers
 end
 
-local function summary(files, r, plan, removed)
+local function summary(files, r, plan, removed, layers)
   local lines_hit, lines_total = {}, 0
   for _, g in ipairs(plan) do lines_hit[g.line] = true end
   local hit = 0
@@ -876,6 +961,7 @@ local function summary(files, r, plan, removed)
   for _ in pairs(r.lines) do lines_total = lines_total + 1 end
   local out = { string.format("Made %d regions for %d of %d lines from %d recordings.", #plan, hit, lines_total, #files) }
   if removed > 0 then out[#out + 1] = string.format("Replaced the %d regions from last time.", removed) end
+  if (layers or 1) > 1 then out[#out + 1] = string.format("Lines that overlap are stacked in %d ruler lanes.", layers) end
   out[#out + 1] = ""
   for i, f in ipairs(files) do
     local fr = r.files[i - 1] or {}
@@ -1074,8 +1160,8 @@ local function main()
         return
       end
       local plan = plan_regions(files, r, opt)
-      local removed = make_regions(plan, opt)
-      ui.message(summary(files, r, plan, removed))
+      local removed, layers = make_regions(plan, opt)
+      ui.message(summary(files, r, plan, removed, layers))
       if opt.beats and reaper.GetSetProjectInfo(0, "PROJECT_TIMEBASE", 0, false) == 0 then
         if ui.confirm("The regions are on the beat now, but this project's timebase is Time, so they won't move if the tempo changes.\n\nTo make them follow the tempo, set Project Settings > \"Timebase for items/envelopes/markers\" to Beats. Open Project Settings now?") then
           reaper.Main_OnCommand(40021, 0) -- File: Project settings...
