@@ -5,6 +5,8 @@
 --   SR_TIMING  seconds | beats
 --   SR_SNAP    beat | grid | bar
 --   SR_LOG     file to write messages to
+--   SR_NUMBERS, SR_SHORTEN  yes | no (region name options)
+--   SR_SKIP_TRACK  name of a track to leave out
 
 local log_path = os.getenv("SR_LOG")
 
@@ -31,7 +33,17 @@ watchdog()
 SCRIPT_REGIONS_TEST = {
   ask_script = function() return os.getenv("SR_SCRIPT") end,
   ask_options = function(done)
-    done { timing = os.getenv("SR_TIMING"), snap = os.getenv("SR_SNAP") or "beat", pad_before = "0", pad_after = "0", model = "accurate", items = "all", replace = "yes", numbers = os.getenv("SR_NUMBERS") or "yes" }
+    -- SR_SKIP_TRACK leaves the track with that name out, like unticking it.
+    local tracks, skip = nil, os.getenv("SR_SKIP_TRACK")
+    if skip then
+      tracks = {}
+      for i = 0, reaper.CountTracks(0) - 1 do
+        local tr = reaper.GetTrack(0, i)
+        local _, name = reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", "", false)
+        if name ~= skip then tracks[reaper.GetTrackGUID(tr)] = true end
+      end
+    end
+    done { timing = os.getenv("SR_TIMING"), snap = os.getenv("SR_SNAP") or "beat", pad_before = "0", pad_after = "0", model = "accurate", items = "all", replace = "yes", numbers = os.getenv("SR_NUMBERS") or "yes", shorten = os.getenv("SR_SHORTEN") or "no", tracks = tracks }
   end,
   message = function(text)
     log("MESSAGE " .. text)

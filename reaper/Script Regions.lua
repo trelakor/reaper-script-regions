@@ -1,11 +1,12 @@
 -- @description Script Regions: a region for every screenplay line spoken in the project's recordings
--- @version 0.1.0
+-- @version 0.1.1
 -- @about
 --   Choose a screenplay (PDF, Final Draft, Fountain or text). Every recording
 --   used by the project's items is transcribed with local Whisper (through the
 --   script-regions helper next to this file), and each place a line is spoken
---   gets a region named after it: "Bartender: What can I get for you? (take 3)",
---   optionally with the line's number in front ("12 Bartender: ...").
+--   gets a region named after it: "Bartender: What can I get for you?",
+--   optionally with the line's number in front ("12 Bartender: ...") or cut
+--   to the first few words.
 --
 --   Only the recordings themselves are read, so effects, item volume and
 --   envelopes make no difference. Timing follows what REAPER plays, even for
@@ -95,8 +96,8 @@ function ui.ask_script()
   return path
 end
 
-local DEFAULTS = { timing = "seconds", snap = "beat", pad_before = "0", pad_after = "0", model = "accurate", items = "all", replace = "yes", numbers = "no" }
-local FIELDS = { "timing", "snap", "pad_before", "pad_after", "model", "items", "replace", "numbers" }
+local DEFAULTS = { timing = "seconds", snap = "beat", pad_before = "0", pad_after = "0", model = "accurate", items = "all", replace = "yes", numbers = "no", shorten = "no" }
+local FIELDS = { "timing", "snap", "pad_before", "pad_after", "model", "items", "replace", "numbers", "shorten" }
 
 -- What each field accepts, to throw out saved values that no longer fit.
 local VALID = {
@@ -106,6 +107,7 @@ local VALID = {
   items = { all = true, selected = true },
   replace = { yes = true, no = true },
   numbers = { yes = true, no = true },
+  shorten = { yes = true, no = true },
 }
 
 -- The last choices, falling back to the defaults for anything missing or stale.
@@ -169,9 +171,12 @@ local function text_at(s, x, y, h)
 end
 
 -- A button; returns true when it was clicked this frame.
-local function button(x, y, w, h, label, primary, released)
-  local over = inside(x, y, w, h)
-  if primary then
+local function button(x, y, w, h, label, primary, released, enabled)
+  enabled = enabled ~= false
+  local over = enabled and inside(x, y, w, h)
+  if not enabled then
+    gfx.set(0.2, 0.2, 0.21)
+  elseif primary then
     local k = over and 1 or 0.88
     gfx.set(0.9 * k, 0.62 * k, 0)
   else
@@ -179,7 +184,7 @@ local function button(x, y, w, h, label, primary, released)
     gfx.set(k, k, k + 0.02)
   end
   gfx.rect(x, y, w, h, 1)
-  if primary then gfx.set(0.1, 0.08, 0.05) else gfx.set(0.9, 0.9, 0.9) end
+  if not enabled then gfx.set(0.45, 0.45, 0.45) elseif primary then gfx.set(0.1, 0.08, 0.05) else gfx.set(0.9, 0.9, 0.9) end
   local tw = gfx.measurestr(label)
   text_at(label, x + math.floor((w - tw) / 2), y, h)
   return over and released
@@ -199,6 +204,7 @@ local ROWS = {
   { key = "items", label = "Items", choices = { { "all", "All items" }, { "selected", "Selected items only" } } },
   { key = "replace", label = "Earlier regions", choices = { { "yes", "Replace them" }, { "no", "Keep them" } } },
   { key = "numbers", label = "Line numbers", choices = { { "no", "Off" }, { "yes", "On  (12 Bartender: ...)" } } },
+  { key = "shorten", label = "Long lines", choices = { { "no", "Full text" }, { "yes", "First 8 words..." } } },
 }
 
 local function row_choices(row, v)
@@ -220,20 +226,68 @@ local function value_text(row, v)
   return v
 end
 
+-- Tracks that hold audio items, in project order.
+local function audio_tracks()
+  local out = {}
+  for i = 0, reaper.CountTracks(0) - 1 do
+    local tr = reaper.GetTrack(0, i)
+    local n = 0
+    for j = 0, reaper.CountTrackMediaItems(tr) - 1 do
+      local take = reaper.GetActiveTake(reaper.GetTrackMediaItem(tr, j))
+      if take and not reaper.TakeIsMIDI(take) then n = n + 1 end
+    end
+    if n > 0 then
+      local _, name = reaper.GetSetMediaTrackInfo_String(tr, "P_NAME", "", false)
+      if name == "" then name = "Track " .. (i + 1) end
+      local c = reaper.GetTrackColor(tr)
+      out[#out + 1] = { guid = reaper.GetTrackGUID(tr), name = name, items = n, color = c ~= 0 and { reaper.ColorFromNative(c) } or nil }
+    end
+  end
+  return out
+end
+
+-- Cut `s` with "..." until it fits in `w` pixels.
+local function fit(s, w)
+  if gfx.measurestr(s) <= w then return s end
+  while #s > 1 and gfx.measurestr(s .. "...") > w do s = s:sub(1, -2) end
+  return s .. "..."
+end
+
 -- Show the options window and call `done(options)`, or `done(nil)` if the
--- user cancels. REAPER stays usable meanwhile.
+-- user cancels. `options.tracks` is the set of chosen tracks' GUIDs. REAPER
+-- stays usable meanwhile.
 function ui.ask_options(done)
   local cur = load_options()
-  local PAD, LABEL_W, ROW_H, FIELD_H, BTN_H = 18, 128, 34, 26, 30
-  open_window(470, PAD + #ROWS * ROW_H + 14 + BTN_H + PAD)
-  local was_down = false
+  local tracks = audio_tracks()
+  -- Tracks are on unless switched off in this project before.
+  local off = {}
+  local _, saved_off = reaper.GetProjExtState(0, EXT, "tracks_off")
+  for g in saved_off:gmatch("%S+") do off[g] = true end
+
+  local PAD, LABEL_W, ROW_H, FIELD_H, BTN_H, TRACK_H, MAX_SHOWN = 18, 128, 34, 26, 30, 24, 8
+  local shown = math.max(1, math.min(#tracks, MAX_SHOWN))
+  local head_y = PAD + #ROWS * ROW_H + 8
+  local list_y = head_y + 26
+  open_window(470, list_y + shown * TRACK_H + 18 + BTN_H + PAD)
+  local was_down, scroll = false, 0
+
+  local function chosen()
+    local n = 0
+    for _, t in ipairs(tracks) do if not off[t.guid] then n = n + 1 end end
+    return n
+  end
 
   local function finish(ok)
     remember_window()
     gfx.quit()
     if not ok then return done(nil) end
     save_options(cur)
-    local o = {}
+    local still_off, on = {}, {}
+    for _, t in ipairs(tracks) do
+      if off[t.guid] then still_off[#still_off + 1] = t.guid else on[t.guid] = true end
+    end
+    reaper.SetProjExtState(0, EXT, "tracks_off", table.concat(still_off, " "))
+    local o = { tracks = on }
     for k, v in pairs(cur) do o[k] = v end
     done(o)
   end
@@ -254,11 +308,22 @@ function ui.ask_options(done)
     if n and n >= 0 then cur[row.key] = string.format("%g", n) end
   end
 
+  -- A text link; returns true when clicked.
+  local function link(label, x, y, released)
+    local w, h = gfx.measurestr(label)
+    local over = inside(x - 4, y, w + 8, 20)
+    if over then gfx.set(0.95, 0.7, 0.2) else gfx.set(0.6, 0.6, 0.6) end
+    gfx.x, gfx.y = x, y + math.floor((20 - h) / 2)
+    gfx.drawstr(label)
+    return over and released
+  end
+
   local function frame()
+    local can_go = #tracks == 0 or chosen() > 0
     local ch = gfx.getchar()
     if ch < 0 then return done(nil) end
     if ch == 27 then return finish(false) end
-    if ch == 13 then return finish(true) end
+    if ch == 13 and can_go then return finish(true) end
     local down = gfx.mouse_cap & 1 == 1
     local released = was_down and not down
     was_down = down
@@ -285,10 +350,70 @@ function ui.ask_options(done)
       if over and released then open = { row, fx, y + FIELD_H } end
     end
 
+    -- Which tracks to read.
+    local lw = gfx.w - PAD * 2
+    gfx.set(0.75, 0.75, 0.75) text_at("Tracks", PAD, head_y, 20)
+    if #tracks > 0 then
+      gfx.set(0.5, 0.5, 0.5) text_at(string.format("%d of %d", chosen(), #tracks), PAD + 62, head_y, 20)
+      local none_x = gfx.w - PAD - gfx.measurestr("None")
+      local all_x = none_x - 18 - gfx.measurestr("All")
+      if link("All", all_x, head_y, released) then off = {} end
+      if link("None", none_x, head_y, released) then
+        for _, t in ipairs(tracks) do off[t.guid] = true end
+      end
+    end
+    local list_h = shown * TRACK_H
+    local max_scroll = math.max(0, #tracks - shown)
+    if gfx.mouse_wheel ~= 0 then
+      if inside(PAD, list_y, lw, list_h) then
+        scroll = math.max(0, math.min(max_scroll, scroll + (gfx.mouse_wheel > 0 and -1 or 1)))
+      end
+      gfx.mouse_wheel = 0
+    end
+    gfx.set(0.17, 0.17, 0.18) gfx.rect(PAD, list_y, lw, list_h, 1)
+    if #tracks == 0 then
+      gfx.set(0.45, 0.45, 0.45) text_at("No audio items in this project", PAD + 10, list_y, TRACK_H)
+    end
+    local rw = lw - (max_scroll > 0 and 8 or 0)
+    for v = 1, shown do
+      local t = tracks[v + scroll]
+      if not t then break end
+      local y = list_y + (v - 1) * TRACK_H
+      local over = inside(PAD, y, rw, TRACK_H)
+      if over then gfx.set(0.23, 0.23, 0.25) gfx.rect(PAD, y, rw, TRACK_H, 1) end
+      local on = not off[t.guid]
+      local bx, by = PAD + 10, y + math.floor((TRACK_H - 14) / 2)
+      if on then
+        gfx.set(0.9, 0.62, 0) gfx.rect(bx, by, 14, 14, 1)
+        gfx.set(0.1, 0.08, 0.05)
+        for d = 0, 1 do
+          gfx.line(bx + 3, by + 7 + d, bx + 6, by + 10 + d)
+          gfx.line(bx + 6, by + 10 + d, bx + 11, by + 4 + d)
+        end
+      else
+        gfx.set(0.5, 0.5, 0.52) gfx.rect(bx, by, 14, 14, 0)
+      end
+      if t.color then
+        gfx.set(t.color[1] / 255, t.color[2] / 255, t.color[3] / 255)
+        gfx.rect(bx + 24, y + 6, 4, TRACK_H - 12, 1)
+      end
+      local count = t.items == 1 and "1 item" or t.items .. " items"
+      local cw = gfx.measurestr(count)
+      local k = on and 0.92 or 0.5
+      gfx.set(k, k, k) text_at(fit(t.name, rw - 36 - 34 - cw - 20), bx + 36, y, TRACK_H)
+      gfx.set(0.5, 0.5, 0.5) text_at(count, PAD + rw - 10 - cw, y, TRACK_H)
+      if over and released then off[t.guid] = not off[t.guid] or nil end
+    end
+    if max_scroll > 0 then
+      local th = math.max(16, math.floor(list_h * shown / #tracks))
+      local ty = list_y + math.floor((list_h - th) * scroll / max_scroll)
+      gfx.set(0.4, 0.4, 0.42) gfx.rect(PAD + lw - 5, ty, 4, th, 1)
+    end
+
     local by = gfx.h - PAD - BTN_H
     local okx = gfx.w - PAD - 132
     if button(okx - 10 - 90, by, 90, BTN_H, "Cancel", false, released) then return finish(false) end
-    if button(okx, by, 132, BTN_H, "Make regions", true, released) then return finish(true) end
+    if button(okx, by, 132, BTN_H, "Make regions", true, released, can_go) then return finish(true) end
     gfx.update()
 
     if open then
@@ -303,6 +428,7 @@ end
 -- Read the dialog's answers, forgiving about spelling.
 local function parse_options(o)
   local function pick(v, choices, default)
+    v = v or ""
     for _, c in ipairs(choices) do if v ~= "" and c:sub(1, #v) == v then return c end end
     return default
   end
@@ -315,6 +441,8 @@ local function parse_options(o)
     selected = pick(o.items, { "all", "selected" }, "all") == "selected",
     replace = pick(o.replace, { "yes", "no" }, "yes") == "yes",
     numbers = pick(o.numbers, { "yes", "no" }, "no") == "yes",
+    shorten = pick(o.shorten, { "yes", "no" }, "no") == "yes",
+    tracks = o.tracks, -- GUID set; nil means every track
   }
 end
 
@@ -322,13 +450,14 @@ end
 
 -- Every audio item to look through, grouped by the file it plays.
 -- Returns files ({ path, hint, items }) in project order.
-local function collect(selected_only)
+local function collect(selected_only, tracks)
   local n = selected_only and reaper.CountSelectedMediaItems(0) or reaper.CountMediaItems(0)
   local files, by_path = {}, {}
   for i = 0, n - 1 do
     local item = selected_only and reaper.GetSelectedMediaItem(0, i) or reaper.GetMediaItem(0, i)
     local take = item and reaper.GetActiveTake(item)
-    if take and not reaper.TakeIsMIDI(take) then
+    local wanted = not tracks or tracks[reaper.GetTrackGUID(reaper.GetMediaItem_Track(item))]
+    if take and wanted and not reaper.TakeIsMIDI(take) then
       -- Walk out of section and reverse wrappers to the file itself.
       local src = reaper.GetMediaItemTake_Source(take)
       local offs, reversed = 0, false
@@ -488,17 +617,13 @@ local function plan_regions(files, r, opt)
   table.sort(found, function(x, y) if x.start ~= y.start then return x.start < y.start end return x.line < y.line end)
 
   -- Items stacked on the same audio (lanes, copies) would repeat a region.
-  local out, take_no = {}, {}
+  local out = {}
   for _, g in ipairs(found) do
     local dup = false
     for k = #out, math.max(1, #out - 8), -1 do
       if out[k].line == g.line and math.abs(out[k].start - g.start) < 0.01 then dup = true break end
     end
-    if not dup then
-      take_no[g.line] = (take_no[g.line] or 0) + 1
-      g.take = take_no[g.line]
-      out[#out + 1] = g
-    end
+    if not dup then out[#out + 1] = g end
   end
 
   for _, g in ipairs(out) do
@@ -509,7 +634,7 @@ local function plan_regions(files, r, opt)
     end
     local line = r.lines[g.line]
     local who = title_case(r.speakers[line.speaker] or "")
-    g.name = string.format("%s%s: %s (take %d)", opt.numbers and (line.number .. " ") or "", who, snippet(line.text, 8), g.take)
+    g.name = string.format("%s%s: %s", opt.numbers and (line.number .. " ") or "", who, opt.shorten and snippet(line.text, 8) or line.text)
     local c = PALETTE[(line.speaker % #PALETTE) + 1]
     g.color = reaper.ColorToNative(c[1], c[2], c[3]) | 0x1000000
   end
@@ -557,7 +682,8 @@ local function summary(files, r, plan, removed)
       out[#out + 1] = string.format("%s: couldn't read it: %s", name, fr.error)
     else
       local shift = (fr.shift and math.abs(fr.shift) >= 0.0005) and string.format(" (REAPER plays it %d ms later than it decodes, allowed for)", math.floor(fr.shift * 1000 + 0.5)) or ""
-      out[#out + 1] = string.format("%s: %s, %d takes%s", name, who or "?", fr.found or 0, shift)
+      local n = fr.found or 0
+      out[#out + 1] = string.format("%s: %s, %d line%s%s", name, who or "?", n, n == 1 and "" or "s", shift)
     end
   end
   return table.concat(out, "\n")
@@ -724,9 +850,9 @@ local function main()
     if not raw then return end
     local opt = parse_options(raw)
 
-    local files = collect(opt.selected)
+    local files = collect(opt.selected, opt.tracks)
     if #files == 0 then
-      return ui.message(opt.selected and "Select some audio items first." or "There are no audio items in this project.")
+      return ui.message(opt.selected and "Select some audio items on the chosen tracks first." or "There are no audio items on the chosen tracks.")
     end
 
     run_helper(script_path, files, opt, function(r)

@@ -2,7 +2,7 @@
 
 A REAPER action that reads a screenplay, listens to every recording the
 project's items use, and makes a region for each place a line is spoken:
-`Bartender: What can I get for you? (take 3)`, coloured by character.
+`Bartender: What can I get for you?`, coloured by character.
 
 ## Download
 
@@ -60,8 +60,10 @@ opens:
 | Pad before / after | Seconds of room around the speech (Other... takes any value). Seconds timing only. |
 | Speech model | Accurate (large-v3-turbo) or Fast (base.en). |
 | Items | All items, or only the selected ones. |
+| Tracks | Tick the tracks to read; all are on at first. The choice is kept per project. |
 | Earlier regions | Replace them: removes the regions this action made last time first. Other regions are never touched. |
 | Line numbers | On puts the line's number in front of each region name (`12 Bartender: ...`). Off by default. |
+| Long lines | Full text (default), or cut to the first 8 words. |
 
 The screenplay can be a PDF, Final Draft (.fdx), Fountain, or a text file
 written either as a screenplay or as `NAME: line` paragraphs.
@@ -84,8 +86,9 @@ same recordings takes seconds.
   all the sound around the words, up to the neighbouring words.
 - One-word lines run straight into the next line ("Say... What if") can't be
   told apart from it and get no region of their own.
-- An item counts the takes that mostly show in it, plus its main take when
-  it's been trimmed to part of one.
+- An item gets a region for each spoken line that mostly shows in it, plus
+  its main line when it's been trimmed to part of one. A line read more than
+  once gets a region every time.
 - Timing follows what REAPER plays. Lossy files (MP3 and the like) start with
   encoder padding that REAPER skips differently from other decoders (77 ms on
   a LAME MP3), so the action measures the offset on a few of the file's items
